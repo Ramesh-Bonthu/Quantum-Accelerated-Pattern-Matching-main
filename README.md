@@ -93,7 +93,7 @@ Quantum-Assisted-Pattern-Matching/
 
 ```bash
 # Clone the repository
-git clone https://github.com/Aditya-Dosapati/Quantum-Assisted-Pattern-Matching.git
+git clone https://github.com/Ramesh-Bonthu/Quantum-Assisted-Pattern-Matching.git
 cd Quantum-Assisted-Pattern-Matching
 
 # Create & activate virtual environment
