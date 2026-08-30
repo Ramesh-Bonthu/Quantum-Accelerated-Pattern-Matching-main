@@ -22,7 +22,7 @@ import numpy as np
 from PIL import Image
 from fastapi import FastAPI, UploadFile, File
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.gzip import GZipMiddleware
 import matplotlib
 matplotlib.use("Agg")
@@ -48,7 +48,7 @@ SCENE_FEAT_CACHE_SIZE = 16
 TARGET_LABEL_CACHE_SIZE = 64
 ANALYSIS_CACHE_SIZE = 20
 FORCE_SINGLE_MATCH = False
-TEMPLATE_MATCH_SYMBOL_THRESHOLD = 0.50
+TEMPLATE_MATCH_SYMBOL_THRESHOLD = 0.40
 RENDER_CIRCUIT_CHART = not LIGHTWEIGHT_MODE
 RENDER_SERVER_CHARTS = not LIGHTWEIGHT_MODE
 ENABLE_TARGET_YOLO_LABEL = False
@@ -316,40 +316,53 @@ def _binary_symbol_similarity(img1: np.ndarray, img2: np.ndarray, size: int = 12
 
 
 def _is_symbol_like_image(img: np.ndarray) -> bool:
-    """Heuristic: monochrome icon-like images have low saturation and simple palette."""
+    """Heuristic: clipart, icons, and diagram images with clean or uniform backgrounds."""
+    if img is None or img.size == 0:
+        return False
     small = cv2.resize(img, (128, 128), interpolation=cv2.INTER_AREA)
-    hsv = cv2.cvtColor(small, cv2.COLOR_RGB2HSV)
-    sat_mean = float(np.mean(hsv[:, :, 1]))
     gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
     _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     fg_ratio = float(np.mean(bw < 128))
-    return sat_mean < 45.0 and 0.05 < fg_ratio < 0.80
+    # Return true for graphics/clipart with distinct foreground elements on plain backgrounds
+    return 0.03 < fg_ratio < 0.85
 
 
 def _template_symbol_candidate(scene_img: np.ndarray, target_img: np.ndarray):
-    """Find best template match candidate for symbol sheets using grayscale NCC."""
+    """Find best multiscale template match candidate for clipart/symbol sheets using grayscale NCC."""
     sh, sw = scene_img.shape[:2]
-    th, tw = target_img.shape[:2]
-    if th >= sh or tw >= sw:
+    th_orig, tw_orig = target_img.shape[:2]
+    if sh < 20 or sw < 20 or th_orig < 10 or tw_orig < 10:
         return None, 0.0
 
     scene_gray = cv2.cvtColor(scene_img, cv2.COLOR_RGB2GRAY)
-    target_gray = cv2.cvtColor(target_img, cv2.COLOR_RGB2GRAY)
     scene_blur = cv2.GaussianBlur(scene_gray, (3, 3), 0)
-    target_blur = cv2.GaussianBlur(target_gray, (3, 3), 0)
 
-    result = cv2.matchTemplate(scene_blur, target_blur, cv2.TM_CCOEFF_NORMED)
-    _, max_val, _, max_loc = cv2.minMaxLoc(result)
+    best_score = -1.0
+    best_candidate = None
 
-    x1, y1 = int(max_loc[0]), int(max_loc[1])
-    x2, y2 = min(x1 + tw, sw), min(y1 + th, sh)
-    if x2 <= x1 or y2 <= y1:
-        return None, 0.0
+    scales = [0.25, 0.35, 0.50, 0.65, 0.80, 1.0, 1.25, 1.5]
+    for scale in scales:
+        tw = int(tw_orig * scale)
+        th = int(th_orig * scale)
+        if tw >= sw or th >= sh or tw < 12 or th < 12:
+            continue
+        
+        target_resized = cv2.resize(target_img, (tw, th), interpolation=cv2.INTER_AREA)
+        target_gray = cv2.cvtColor(target_resized, cv2.COLOR_RGB2GRAY)
+        target_blur = cv2.GaussianBlur(target_gray, (3, 3), 0)
 
-    crop = scene_img[y1:y2, x1:x2]
-    if crop.size == 0:
-        return None, 0.0
-    return (x1, y1, x2, y2, crop), float(max_val)
+        result = cv2.matchTemplate(scene_blur, target_blur, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(result)
+
+        if max_val > best_score:
+            best_score = float(max_val)
+            x1, y1 = int(max_loc[0]), int(max_loc[1])
+            x2, y2 = min(x1 + tw, sw), min(y1 + th, sh)
+            crop = scene_img[y1:y2, x1:x2]
+            if crop.size > 0:
+                best_candidate = (x1, y1, x2, y2, crop)
+
+    return best_candidate, best_score
 
 
 def _intersection_over_union(box_a: tuple[int, int, int, int], box_b: tuple[int, int, int, int]) -> float:
@@ -507,6 +520,11 @@ async def index():
     return FileResponse(os.path.join(_STATIC_DIR, "index.html"))
 
 
+@app.get("/favicon.ico")
+async def favicon():
+    return Response(status_code=204)
+
+
 @app.get("/api/device")
 async def get_device():
     return {"device": DEVICE}
@@ -599,6 +617,12 @@ async def analyze(
         candidates = uniform_grid_split(scene_img, 3, 3)
         candidate_labels = [target_object_label] * len(candidates)
         detection_method = "Uniform Grid Split (3×3 fallback)"
+
+    # Always incorporate multiscale template match candidate into candidates pool if valid
+    if template_candidate is not None and template_score >= 0.35:
+        if not any(_intersection_over_union(template_candidate[:4], c[:4]) > 0.5 for c in candidates):
+            candidates.insert(0, template_candidate)
+            candidate_labels.insert(0, target_object_label)
 
 
     raw_candidates_detected = len(candidates)
@@ -789,14 +813,20 @@ async def analyze(
             f"Best-vs-rest gap too small ({score_gap:.4f} < {min_score_gap_threshold})"
         )
 
-    # Repeated icon grids naturally have high cross-similarity and tight score clustering.
-    # Keep classic behavior for normal scenes; only mildly relax for repeated-grid scenes.
-    if pattern_absent and "Grid" in detection_method:
-        if is_repeat_grid_scene:
-            if best_score >= 0.62 and noise_margin >= 0.02 and score_gap >= 0.003:
-                pattern_absent = False
-        elif best_score >= 0.62 and noise_margin >= 0.03 and score_gap >= 0.005:
+    # Override pattern absence rejection if strong multiscale template match or standout top score exists
+    if pattern_absent:
+        has_template_support = template_candidate is not None and template_score >= 0.35
+        has_standout_gap = score_gap >= 0.03 and best_score >= 0.40
+        has_high_separation = separation >= 1.5 and best_score >= 0.42
+
+        if has_template_support or has_standout_gap or has_high_separation:
             pattern_absent = False
+        elif "Grid" in detection_method:
+            if is_repeat_grid_scene:
+                if best_score >= 0.45 and score_gap >= 0.003:
+                    pattern_absent = False
+            elif best_score >= 0.45 and score_gap >= 0.005:
+                pattern_absent = False
 
     if pattern_absent and STRICT_ABSENCE_MODE:
         return {
