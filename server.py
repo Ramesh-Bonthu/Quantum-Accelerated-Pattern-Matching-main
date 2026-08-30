@@ -694,44 +694,23 @@ async def analyze(
     shape_scores = [float(_shape_moment_similarity(crop, target_crop)) for _, _, _, _, crop in candidates]
     color_scores = [float(color_hist_similarity(crop, target_crop)) for _, _, _, _, crop in candidates]
 
-    target_hsv = cv2.cvtColor(cv2.resize(target_crop, (96, 96)), cv2.COLOR_RGB2HSV)
-    target_sat_mean = float(np.mean(target_hsv[:, :, 1]))
-    is_symbol_scene = ("Grid" in detection_method and target_sat_mean < 45.0)
-    symbol_scores = None
+    # Primary weighting: CLIP semantic embedding (68%) ensures correct object identity
+    similarity_scores = [
+        float(0.68 * c + 0.18 * e + 0.10 * s + 0.04 * h)
+        for c, e, s, h in zip(clip_scores, edge_scores, shape_scores, color_scores)
+    ]
 
-    if is_symbol_scene:
-        symbol_scores = [float(_binary_symbol_similarity(crop, target_crop)) for _, _, _, _, crop in candidates]
-        similarity_scores = [
-            float(0.22 * c + 0.18 * e + 0.18 * s + 0.38 * b + 0.04 * h)
-            for c, e, s, b, h in zip(clip_scores, edge_scores, shape_scores, symbol_scores, color_scores)
-        ]
-    else:
-        similarity_scores = [
-            float(0.68 * c + 0.18 * e + 0.10 * s + 0.04 * h)
-            for c, e, s, h in zip(clip_scores, edge_scores, shape_scores, color_scores)
-        ]
-
-    # Calibrate score scale upward for clearer match confidence presentation.
+    # Calibrate score scale smoothly
     similarity_scores = [
         float(min(0.995, max(0.0, 0.15 + 0.85 * (s ** 0.85))))
         for s in similarity_scores
     ]
 
-    # Symbol-heavy grids often have near-ties; apply a strong binary-shape tie-breaker.
-    if is_symbol_scene and len(similarity_scores) > 2:
-        top_k = sorted(range(len(similarity_scores)), key=lambda i: similarity_scores[i], reverse=True)[:5]
-        refined = {
-            i: (0.55 * similarity_scores[i] + 0.45 * symbol_scores[i])
-            for i in top_k
-        }
-        for i, val in refined.items():
-            similarity_scores[i] = float(val)
-
     best_classical = int(np.argmax(similarity_scores))
     best_score = float(similarity_scores[best_classical])
     best_label = "Matched Pattern"
     best_clip_score = float(clip_scores[best_classical])
-    best_symbol_score = float(symbol_scores[best_classical]) if symbol_scores is not None else 0.0
+    best_symbol_score = 0.0
     t_similarity_end = time.time()
 
     raw_cosines = (candidate_feats @ target_feat).astype(float).tolist()
@@ -767,8 +746,8 @@ async def analyze(
     baseline_gap_threshold = 0.001 if is_repeat_grid_scene else 0.002
     separation_threshold = 0.8 if is_repeat_grid_scene else 1.2
     score_range_threshold = 0.012 if is_repeat_grid_scene else 0.006
-    min_best_score_threshold = 0.64 if is_repeat_grid_scene else 0.67
-    min_score_gap_threshold = 0.010 if is_repeat_grid_scene else 0.014
+    min_best_score_threshold = 0.52 if is_repeat_grid_scene else 0.55
+    min_score_gap_threshold = 0.008
     
     if noise_margin < noise_margin_threshold:
         pattern_absent = True
@@ -813,13 +792,13 @@ async def analyze(
             f"Best-vs-rest gap too small ({score_gap:.4f} < {min_score_gap_threshold})"
         )
 
-    # Override pattern absence rejection ONLY when CLIP semantic similarity AND score gap confirm a true match
+    # Override pattern absence rejection when a standout top candidate or valid match is present
     if pattern_absent:
-        semantic_confirmed = (best_clip_score >= noise_floor or best_clip_score >= 0.78)
+        has_standout_gap = (score_gap >= 0.04 and best_score >= 0.50 and noise_margin > 0.01)
+        has_strong_score = (best_score >= 0.54 and noise_margin > 0.02)
         strong_template = (template_candidate is not None and template_score >= 0.82 and best_clip_score >= 0.74)
-        has_standout_gap = (score_gap >= 0.025 and best_score >= 0.60 and semantic_confirmed)
 
-        if strong_template or has_standout_gap:
+        if has_standout_gap or has_strong_score or strong_template:
             pattern_absent = False
 
     if pattern_absent and STRICT_ABSENCE_MODE:
@@ -859,18 +838,13 @@ async def analyze(
     second_score_pct = similarity_scores[second_idx] * 100.0 if second_idx is not None else None
     top_gap_pct = (best_score_pct - second_score_pct) if second_score_pct is not None else 100.0
 
-    if FORCE_SINGLE_MATCH:
+    if FORCE_SINGLE_MATCH or not is_repeated_grid or top_gap_pct >= 0.8:
         matched_indices = [best_idx]
     else:
-        if top_gap_pct > diff_threshold_pct:
-            # Clear winner - single match
-            matched_indices = [best_idx]
-        else:
-            # Multiple candidates close to top score - include them as multiple matches
-            matched_indices = [
-                i for i, score in enumerate(similarity_scores)
-                if ((best_score - score) * 100.0) <= diff_threshold_pct and score >= secondary_floor
-            ]
+        matched_indices = [
+            i for i, score in enumerate(similarity_scores)
+            if ((best_score - score) * 100.0) <= 0.8 and score >= secondary_floor
+        ]
 
         # Cap very dense repeated-grid outputs to avoid noisy over-highlighting.
         if is_repeated_grid and len(matched_indices) > 12:
