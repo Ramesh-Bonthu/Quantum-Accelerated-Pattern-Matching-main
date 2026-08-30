@@ -48,7 +48,7 @@ SCENE_FEAT_CACHE_SIZE = 16
 TARGET_LABEL_CACHE_SIZE = 64
 ANALYSIS_CACHE_SIZE = 20
 FORCE_SINGLE_MATCH = False
-TEMPLATE_MATCH_SYMBOL_THRESHOLD = 0.40
+TEMPLATE_MATCH_SYMBOL_THRESHOLD = 0.78
 RENDER_CIRCUIT_CHART = not LIGHTWEIGHT_MODE
 RENDER_SERVER_CHARTS = not LIGHTWEIGHT_MODE
 ENABLE_TARGET_YOLO_LABEL = False
@@ -593,14 +593,14 @@ async def analyze(
         yolo_candidates, yolo_candidate_labels = _collect_yolo_candidates(scene_img)
 
     # Choose best strategy
-    if template_candidate is not None and template_score >= TEMPLATE_MATCH_SYMBOL_THRESHOLD:
-        candidates = [template_candidate]
-        candidate_labels = [target_object_label]
-        detection_method = f"Template Symbol Match ({template_score:.2f})"
-    elif len(grid_candidates) >= 4:
+    if len(grid_candidates) >= 4:
         candidates = grid_candidates
         candidate_labels = [target_object_label] * len(candidates)
         detection_method = "Grid Tile Detection (contour-based)"
+    elif template_candidate is not None and template_score >= TEMPLATE_MATCH_SYMBOL_THRESHOLD:
+        candidates = [template_candidate]
+        candidate_labels = [target_object_label]
+        detection_method = f"Template Symbol Match ({template_score:.2f})"
     elif len(yolo_candidates) >= 2:
         candidates = yolo_candidates
         candidate_labels = yolo_candidate_labels
@@ -619,7 +619,7 @@ async def analyze(
         detection_method = "Uniform Grid Split (3×3 fallback)"
 
     # Always incorporate multiscale template match candidate into candidates pool if valid
-    if template_candidate is not None and template_score >= 0.35:
+    if template_candidate is not None and template_score >= 0.40:
         if not any(_intersection_over_union(template_candidate[:4], c[:4]) > 0.5 for c in candidates):
             candidates.insert(0, template_candidate)
             candidate_labels.insert(0, target_object_label)
@@ -813,20 +813,14 @@ async def analyze(
             f"Best-vs-rest gap too small ({score_gap:.4f} < {min_score_gap_threshold})"
         )
 
-    # Override pattern absence rejection if strong multiscale template match or standout top score exists
+    # Override pattern absence rejection ONLY when CLIP semantic similarity AND score gap confirm a true match
     if pattern_absent:
-        has_template_support = template_candidate is not None and template_score >= 0.35
-        has_standout_gap = score_gap >= 0.03 and best_score >= 0.40
-        has_high_separation = separation >= 1.5 and best_score >= 0.42
+        semantic_confirmed = (best_clip_score >= noise_floor or best_clip_score >= 0.78)
+        strong_template = (template_candidate is not None and template_score >= 0.82 and best_clip_score >= 0.74)
+        has_standout_gap = (score_gap >= 0.025 and best_score >= 0.60 and semantic_confirmed)
 
-        if has_template_support or has_standout_gap or has_high_separation:
+        if strong_template or has_standout_gap:
             pattern_absent = False
-        elif "Grid" in detection_method:
-            if is_repeat_grid_scene:
-                if best_score >= 0.45 and score_gap >= 0.003:
-                    pattern_absent = False
-            elif best_score >= 0.45 and score_gap >= 0.005:
-                pattern_absent = False
 
     if pattern_absent and STRICT_ABSENCE_MODE:
         return {
