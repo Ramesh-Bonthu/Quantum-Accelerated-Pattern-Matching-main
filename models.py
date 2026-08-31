@@ -36,6 +36,12 @@ def load_models():
         clip_model = None
         clip_processor = None
     else:
-        clip_model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32", low_cpu_mem_usage=True).to(DEVICE)
-        clip_processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
+        try:
+            # Try loading cached local model files first to avoid network latency/DNS errors
+            clip_model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32", low_cpu_mem_usage=True, local_files_only=True).to(DEVICE)
+            clip_processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32", local_files_only=True)
+        except Exception:
+            # Fall back to online fetch if local cache is not available
+            clip_model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32", low_cpu_mem_usage=True).to(DEVICE)
+            clip_processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
     return yolo, clip_model, clip_processor
